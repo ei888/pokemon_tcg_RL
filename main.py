@@ -1,6 +1,7 @@
 import os
 import sys
 import glob
+import json
 import math
 import random
 import re
@@ -9,7 +10,8 @@ import torch.nn
 import torch.nn.functional
 import torch.optim
 import matplotlib.pyplot as plt # Added for visualization
-
+import numpy as np
+from collections import deque
 # --- 1. Environment & Setup ---
 from cg.api import (
     AreaType, Card, Observation, OptionType, PlayerState, Pokemon,
@@ -17,6 +19,9 @@ from cg.api import (
     search_begin, search_end, search_step, to_observation_class,
 )
 from cg.game import battle_start, battle_finish, battle_select
+
+from training_bots import agent_basic, agent_intermediate, agent_advanced
+
 
 all_card = all_card_data()
 card_table = {c.cardId:c for c in all_card}
@@ -53,26 +58,36 @@ class DecoderLayer(torch.nn.Module):
         return self.norm2(res + y)
 
 class MyModel(torch.nn.Module):
-    def __init__(self, d_model: int, num_heads: int, d_feedforward: int, num_layers_encoder: int, num_layers_decoder: int):
+    def __init__(self, d_model: int, num_heads: int, d_feedforward: int, num_layers_encoder: int, num_layers_decoder: int, num_archetypes: int):
         super(MyModel, self).__init__()
         self.d_model = d_model
         self.encoder_bag = torch.nn.EmbeddingBag(encoder_size, d_model, mode="sum")
         encoder_layer = torch.nn.TransformerEncoderLayer(d_model, num_heads, d_feedforward, 0)
         self.encoder = torch.nn.TransformerEncoder(encoder_layer, num_layers_encoder, enable_nested_tensor=False)
         self.encoder_fc = torch.nn.Linear(d_model, 1)
+        # New heads: both read off the same mean-pooled encoder representation the
+        # value head uses, so they're cheap (one extra Linear layer each).
+        self.opponent_fc = torch.nn.Linear(d_model, card_count)
+        self.archetype_fc = torch.nn.Linear(d_model, num_archetypes)
         self.decoder_bag = torch.nn.EmbeddingBag(decoder_size, d_model, mode="sum")
         self.decoder = torch.nn.ModuleList()
         for _ in range(num_layers_decoder):
             self.decoder.append(DecoderLayer(d_model, num_heads, d_feedforward))
         self.decoder_fc = torch.nn.Linear(d_model, 1)
 
-    def forward(self, index_encoder: torch.Tensor, value_encoder: torch.Tensor, offset_encoder: torch.Tensor, index_decoder: torch.Tensor, value_decoder: torch.Tensor, offset_decoder: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, index_encoder: torch.Tensor, value_encoder: torch.Tensor, offset_encoder: torch.Tensor, index_decoder: torch.Tensor, value_decoder: torch.Tensor, offset_decoder: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         v = self.encoder_bag(index_encoder, offset_encoder, value_encoder)
         v = v.reshape(-1, num_words_encoder, self.d_model).transpose(0, 1)
         batch_size = v.size(1)
         encoder_out = self.encoder(v)
         v = self.encoder_fc(encoder_out)
         v = torch.tanh(v.mean(0))
+
+        # Pool encoder_out itself (not the value projection) for the new heads,
+        # since they need the full d_model representation, not a scalar.
+        pooled = encoder_out.mean(0)
+        opp_composition = torch.nn.functional.softplus(self.opponent_fc(pooled))
+        archetype_logits = self.archetype_fc(pooled)
 
         p = self.decoder_bag(index_decoder, offset_decoder, value_decoder)
         p = p.reshape(batch_size, -1, self.d_model).transpose(0, 1)
@@ -81,7 +96,7 @@ class MyModel(torch.nn.Module):
         p = self.decoder_fc(p)
         p = p.transpose(0, 1).view(batch_size, -1)
         p = torch.tanh(p)
-        return (v, p)
+        return (v, p, opp_composition, archetype_logits)
 
 class SparseVector:
     index: list[int]
@@ -244,7 +259,7 @@ def get_decoder_input(obs: Observation, actions: list[list[int]]) -> SparseVecto
 
 def eval_nn(sv_enc: SparseVector, sv_dec:SparseVector, model: MyModel) -> tuple[float, list[float]]:
     device = next(model.parameters()).device
-    value, policy = model(
+    value, policy, _, _ = model(
         torch.tensor(sv_enc.index, dtype=torch.int32, device=device),
         torch.tensor(sv_enc.value, dtype=torch.float32, device=device),
         torch.tensor(sv_enc.offset, dtype=torch.int32, device=device),
@@ -253,12 +268,33 @@ def eval_nn(sv_enc: SparseVector, sv_dec:SparseVector, model: MyModel) -> tuple[
         torch.tensor(sv_dec.offset, dtype=torch.int32, device=device))
     return (value.tolist()[0][0], policy.tolist()[0])
 
+def eval_nn_opponent(sv_enc: SparseVector, sv_dec: SparseVector, model: MyModel) -> tuple[list[float], list[float]]:
+    """Root-only auxiliary eval: predicted opponent hidden-zone card composition
+    (used to determinize search) and archetype probabilities (used for training only,
+    for now -- not yet fed back in as conditioning). Never call this inside the tree
+    search itself; it's only needed once per real move, before determinization."""
+    device = next(model.parameters()).device
+    _, _, opp_composition, archetype_logits = model(
+        torch.tensor(sv_enc.index, dtype=torch.int32, device=device),
+        torch.tensor(sv_enc.value, dtype=torch.float32, device=device),
+        torch.tensor(sv_enc.offset, dtype=torch.int32, device=device),
+        torch.tensor(sv_dec.index, dtype=torch.int32, device=device),
+        torch.tensor(sv_dec.value, dtype=torch.float32, device=device),
+        torch.tensor(sv_dec.offset, dtype=torch.int32, device=device))
+    archetype_probs = torch.softmax(archetype_logits, dim=-1)
+    return (opp_composition.tolist()[0], archetype_probs.tolist()[0])
+
 class LearnSample:
-    def __init__(self, value: float, policy: list[float], sv_enc: SparseVector, sv_dec:SparseVector):
+    def __init__(self, value: float, policy: list[float], sv_enc: SparseVector, sv_dec:SparseVector,
+                 opp_target: list[float] | None = None, archetype_target: int = 0):
         self.value = value
         self.policy = policy
         self.sv_enc = sv_enc
         self.sv_dec = sv_dec
+        # Only populated for root samples during self-play (see compute_opponent_training_targets);
+        # tree-internal evaluations never get a real label and keep the defaults.
+        self.opp_target = opp_target if opp_target is not None else [0.0] * card_count
+        self.archetype_target = archetype_target
 
 class Child:
     node: 'Node | None'
@@ -290,6 +326,21 @@ class Node:
             self.parent.backprop(value)
 
 # --- 3. MCTS & Exploration (Updated with Simulated Annealing parameters) ---
+def enumerate_actions(obs: Observation) -> list[list[int]]:
+    actions = []
+    indices = list(range(obs.select.maxCount))
+    for _ in range(64):
+        actions.append(indices.copy())
+        for i in range(len(indices)):
+            index = len(indices) - i - 1
+            if indices[index] < len(obs.select.option) - i - 1:
+                indices[index] += 1
+                for j in range(index+1, len(indices)):
+                    indices[j] = indices[j - 1] + 1
+                break
+        else: break
+    return actions
+
 def create_node(parent: Node | None, search_state: SearchState, your_index: int, your_deck: list[int], model: MyModel) -> tuple[Node, LearnSample | None]:
     node = Node(parent, search_state)
     obs = search_state.observation
@@ -301,18 +352,7 @@ def create_node(parent: Node | None, search_state: SearchState, your_index: int,
         node.backprop(node.value)
         sample = None
     else:
-        actions = []
-        indices = list(range(obs.select.maxCount))
-        for _ in range(64):
-            actions.append(indices.copy())
-            for i in range(len(indices)):
-                index = len(indices) - i - 1
-                if indices[index] < len(obs.select.option) - i - 1:
-                    indices[index] += 1
-                    for j in range(index+1, len(indices)):
-                        indices[j] = indices[j - 1] + 1
-                    break
-            else: break
+        actions = enumerate_actions(obs)
 
         sv_enc = get_encoder_input(obs, your_deck)
         sv_dec = get_decoder_input(obs, actions)
@@ -330,6 +370,100 @@ def create_node(parent: Node | None, search_state: SearchState, your_index: int,
         for c in node.children: c.prob /= sum
         sample = LearnSample(value, policy, sv_enc, sv_dec)
     return (node, sample)
+
+def _weighted_sample_without_replacement(items: list[tuple[int, float]], k: int) -> list[int]:
+    """Efraimidis-Spirakis weighted reservoir sampling: draw up to k values from
+    `items` (value, weight) without replacement, proportional to weight."""
+    keyed = []
+    for value, w in items:
+        w = max(w, 1e-9)
+        u = random.random()
+        key = -math.log(u) / w
+        keyed.append((key, value))
+    keyed.sort(key=lambda t: t[0])
+    return [value for _, value in keyed[:k]]
+
+def sample_opponent_hidden_zone(opp_composition: list[float], obs: Observation, your_index: int) -> tuple[list[int], list[int], list[int]]:
+    """Determinize the opponent's hand + remaining deck + prizes as one consistent
+    sample, weighted by the opponent-composition head's predicted counts. Replaces
+    the old constant Snorlax/Energy-card fill. Cards already visible on the
+    opponent's own board/discard are excluded and count against each card's copy cap."""
+    state = obs.current
+    opp = state.players[1 - your_index]
+
+    visible_counts: dict[int, int] = {}
+    def mark_visible(card_id: int):
+        visible_counts[card_id] = visible_counts.get(card_id, 0) + 1
+
+    for poke_list in (opp.active, opp.bench):
+        for poke in (poke_list or []):
+            if poke is not None:
+                mark_visible(poke.id)
+                for tool in (poke.tools or []): mark_visible(tool.id)
+                for energy in (poke.energyCards or []): mark_visible(energy.id)
+    for card in (opp.discard or []):
+        mark_visible(card.id)
+
+    needed = opp.deckCount + opp.handCount + len(opp.prize)
+
+    items = []
+    for card_id in range(card_count):
+        data = card_table.get(card_id)
+        if data is None:
+            continue  # not a real card -- a gap in the ID space, must never be sampled
+        cap = 1 if data.aceSpec else 4
+        remaining_cap = max(0, cap - visible_counts.get(card_id, 0))
+        if remaining_cap <= 0:
+            continue
+        weight = opp_composition[card_id] if card_id < len(opp_composition) else 0.0
+        for _ in range(remaining_cap):
+            items.append((card_id, weight))
+
+    sampled_ids = _weighted_sample_without_replacement(items, needed)
+
+    # Defensive fallback, matching the existing hidden_pool fallback pattern: if for
+    # any reason we couldn't fill the required count (shouldn't happen in practice
+    # since the card pool vastly exceeds what's needed), pad uniformly at random.
+    if len(sampled_ids) < needed:
+        fallback_pool = [card_id for card_id, _ in items]
+        random.shuffle(fallback_pool)
+        for card_id in fallback_pool:
+            if len(sampled_ids) >= needed: break
+            sampled_ids.append(card_id)
+
+    random.shuffle(sampled_ids)
+    opponent_hand_ids = sampled_ids[:opp.handCount]
+    opponent_deck_ids = sampled_ids[opp.handCount: opp.handCount + opp.deckCount]
+    opponent_prize_ids = sampled_ids[opp.handCount + opp.deckCount:]
+    return (opponent_deck_ids, opponent_hand_ids, opponent_prize_ids)
+
+def compute_opponent_training_targets(obs: Observation, opponent_true_deck: list[int], your_index: int) -> list[float]:
+    """Ground-truth label for the opponent-composition head. Only usable during
+    self-play, where the training loop itself chose the opponent's true decklist --
+    this must never be fed into the network's own inputs, only used as a label,
+    computed the same way hidden_pool is computed for your own side in mcts_agent,
+    just pointed at the opponent's real deck instead of a guess."""
+    state = obs.current
+    opp = state.players[1 - your_index]
+
+    remaining = opponent_true_deck.copy()
+    def remove_id(card_id: int):
+        if card_id in remaining: remaining.remove(card_id)
+
+    for poke_list in (opp.active, opp.bench):
+        for poke in (poke_list or []):
+            if poke is not None:
+                remove_id(poke.id)
+                for tool in (poke.tools or []): remove_id(tool.id)
+                for energy in (poke.energyCards or []): remove_id(energy.id)
+    for card in (opp.discard or []):
+        remove_id(card.id)
+
+    target = [0.0] * card_count
+    for card_id in remaining:
+        if 0 <= card_id < card_count:
+            target[card_id] += 1.0
+    return target
 
 # MODIFIED: Accepts exploration_rate dynamically
 def mcts_agent(obs_dict: dict, your_deck: list[int], model: MyModel, exploration_rate: float = 0.4) -> tuple[list[int], LearnSample]:
@@ -383,13 +517,23 @@ def mcts_agent(obs_dict: dict, your_deck: list[int], model: MyModel, exploration
         if cid in remaining_pool: remaining_pool.remove(cid)
     counted_prize = random.sample(remaining_pool, len(ps.prize))
 
+    # Root-only forward pass to predict what's actually in the opponent's hidden
+    # zone, replacing the old constant Snorlax/Energy-card fill. This runs once per
+    # real move (not once per tree simulation), so the extra cost is bounded.
+    root_actions = enumerate_actions(obs)
+    sv_enc_root = get_encoder_input(obs, your_deck)
+    sv_dec_root = get_decoder_input(obs, root_actions)
+    opp_composition, _archetype_probs = eval_nn_opponent(sv_enc_root, sv_dec_root, model)
+    opponent_deck_ids, opponent_hand_ids, opponent_prize_ids = sample_opponent_hidden_zone(
+        opp_composition, obs, your_index)
+
     search_state = search_begin(
         obs,
         your_deck=counted_deck,
         your_prize=counted_prize,
-        opponent_deck=[1072] * state.players[1 - your_index].deckCount,
-        opponent_prize=[1] * len(state.players[1 - your_index].prize),
-        opponent_hand=[1] * state.players[1 - your_index].handCount,
+        opponent_deck=opponent_deck_ids,
+        opponent_prize=opponent_prize_ids,
+        opponent_hand=opponent_hand_ids,
         opponent_active=[1072] if len(active) > 0 and active[0] == None else [])
 
     root, sample = create_node(None, search_state, your_index, your_deck, model)
@@ -491,8 +635,46 @@ def get_win_reason(obs, result):
         
     return "Other / Unknown"
 
+def get_opponent_agent(generation: int):
+    """Select opponent based on training phase."""
+    if generation < 6:
+        # Phase 1: mix self-play with basic bot
+        if random.random() < 0.2:
+            return agent_basic, "basic"
+        else:
+            return None, "self"  # Self-play (network plays both sides)
+    elif generation < 25:
+        # Phase 2: intermediate bot
+        return agent_intermediate, "intermediate"
+    else:
+        # Phase 3: advanced bot + occasional specialist
+        if random.random() < 0.9:
+            return agent_advanced, "advanced"
+        else:
+            return agent_advanced, "advanced"  # TODO:Replace with specialist later 
+        
+def get_current_temp(generation: int, intermediate_winrate: float, advanced_winrate: float, previous_temp: float):
+    # Simulated Annealing Hyperparameters
+    INITIAL_TEMPERATURE = 1.0  # High entropy/exploration at start
+    DECAY_RATE = 0.85          # Geometric decay rate
+    temp = previous_temp
+    if generation < 6:
+        temp = INITIAL_TEMPERATURE * (DECAY_RATE ** generation)
+    elif generation < 25:
+        if intermediate_winrate < 0.4:
+            temp *= 1.1
+        elif intermediate_winrate > 0.7:
+            temp *= 0.95
+    else:
+        if advanced_winrate < 0.4:
+            temp *= 1.1
+        elif advanced_winrate > 0.7:
+            temp *= 0.95
+                  
+    return temp
+
 # --- 4. Initialization & Device Setup ---
-sample_deck = [149,149,149,149,
+my_deck = [149,149,149,149,
                93,93,93,93,
                89,89,89,89,
                90,90,90,90,
@@ -511,7 +693,73 @@ sample_deck = [149,149,149,149,
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Current Device: {device}")
 
-model = MyModel(128, 2, 256, 1, 1)
+import csv
+import random
+from pathlib import Path
+
+deck_folder = Path("opp_decks")
+
+opponent_decks = {}
+
+for csv_file in deck_folder.glob("*.csv"):
+    with open(csv_file, newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        # Flatten every field across every row and cast to int, so this works
+        # whether the CSV is one card ID per row or comma-separated on one row.
+        card_ids = []
+        for row in reader:
+            for field in row:
+                field = field.strip()
+                if field:
+                    card_ids.append(int(field))
+        if len(card_ids) != 60:
+            print(f"⚠️  Skipping {csv_file.name}: found {len(card_ids)} cards, expected 60.")
+            continue
+        opponent_decks[csv_file.stem] = card_ids
+
+if not opponent_decks:
+    raise RuntimeError(
+        f"No valid 60-card decks found in '{deck_folder.resolve()}'. "
+        f"Check that the folder exists relative to your working directory and CSVs are well-formed."
+    )
+print(f"📚 Loaded {len(opponent_decks)} opponent decks: {list(opponent_decks.keys())}")
+
+# --- Archetype registry ---
+# Index 0 is reserved for "unknown", index 1 for "my own deck" (used when the true
+# opponent-in-context is piloting my_deck, e.g. from the other side during self-play).
+# Persisted to disk so indices stay stable across runs even if opp_decks/ gains new
+# files later -- otherwise a previously-trained archetype head's classes would
+# silently shift meaning.
+ARCHETYPE_UNKNOWN_ID = 0
+ARCHETYPE_MY_DECK_ID = 1
+archetype_registry_path = os.path.join(DRIVE_SAVE_DIR, "archetype_labels.json")
+archetype_names_sorted = sorted(opponent_decks.keys())
+
+if os.path.exists(archetype_registry_path):
+    with open(archetype_registry_path, "r", encoding="utf-8") as f:
+        archetype_to_id = json.load(f)
+    next_id = max(archetype_to_id.values(), default=1) + 1
+    changed = False
+    for name in archetype_names_sorted:
+        if name not in archetype_to_id:
+            archetype_to_id[name] = next_id
+            next_id += 1
+            changed = True
+    if changed:
+        with open(archetype_registry_path, "w", encoding="utf-8") as f:
+            json.dump(archetype_to_id, f, indent=2)
+else:
+    archetype_to_id = {"__unknown__": ARCHETYPE_UNKNOWN_ID, "__my_deck__": ARCHETYPE_MY_DECK_ID}
+    for i, name in enumerate(archetype_names_sorted):
+        archetype_to_id[name] = i + 2
+    with open(archetype_registry_path, "w", encoding="utf-8") as f:
+        json.dump(archetype_to_id, f, indent=2)
+
+num_archetypes = max(archetype_to_id.values()) + 1
+print(f"🗂️  Archetype registry ({num_archetypes} classes): {archetype_to_id}")
+
+
+model = MyModel(128, 2, 256, 1, 1, num_archetypes)
 model = model.to(device)
 
 model_files = glob.glob(f"{DRIVE_SAVE_DIR}/model*.pth")
@@ -527,8 +775,19 @@ for f in model_files:
             latest_file = f
 
 if latest_num >= 0:
-    model.load_state_dict(torch.load(latest_file, map_location=device))
-    print(f"✅ Loaded recent brain memory ({latest_file})!")
+    # strict=False: older checkpoints won't have opponent_fc/archetype_fc weights.
+    # Those two heads get randomly initialized; everything else (including the
+    # already-trained value/policy heads) loads normally.
+    state_dict = torch.load(latest_file, map_location=device)
+    result = model.load_state_dict(state_dict, strict=False)
+    if result.missing_keys or result.unexpected_keys:
+        print(f"⚠️  Loaded {latest_file} with architecture differences (expected when adding new heads):")
+        if result.missing_keys:
+            print(f"   New/randomly-initialized parameters: {result.missing_keys}")
+        if result.unexpected_keys:
+            print(f"   Ignored parameters no longer in the model: {result.unexpected_keys}")
+    else:
+        print(f"✅ Loaded recent brain memory ({latest_file})!")
     start_counter = latest_num + 1
 else:
     print("🆕 No save data found. Starting fresh.")
@@ -537,27 +796,39 @@ else:
 optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 loss_fn_enc = torch.nn.HuberLoss(delta=0.2)
 loss_fn_dec = torch.nn.HuberLoss(reduction="none", delta=0.1)
+loss_fn_opp = torch.nn.HuberLoss(delta=0.5)
+loss_fn_archetype = torch.nn.CrossEntropyLoss()
+# Kept small so the new auxiliary heads don't dominate gradient before the
+# value/policy heads have anything useful to search over.
+OPP_LOSS_WEIGHT = 0.15
+ARCHETYPE_LOSS_WEIGHT = 0.15
 
 
 # --- 5. Main Training Loop with Simulated Annealing & Graphing ---
 
 # Simulated Annealing Hyperparameters
-TOTAL_GENERATIONS = 5
+TOTAL_GENERATIONS = 30
 INITIAL_TEMPERATURE = 1.0  # High entropy/exploration at start
 DECAY_RATE = 0.85          # Geometric decay rate
 
 # History Tracking for Graph
 history_entropy = []
 history_winrate = []
-
+current_temp = INITIAL_TEMPERATURE
+win_against_basic = deque(maxlen=100)
+win_against_intermediate = deque(maxlen=100)
+win_against_advanced = deque(maxlen=100)
+winrate_basic = 0
+winrate_intermediate = 0
+winrate_advanced = 0
 for counter in range(TOTAL_GENERATIONS):
     current_save_num = start_counter + counter
     save_path = os.path.join(DRIVE_SAVE_DIR, f"model{current_save_num}.pth")
     torch.save(model.state_dict(), save_path)
     print(f"\n💾 Saved generation {current_save_num} to Google Drive.")
-
+    previous_temp = current_temp
     # Apply Simulated Annealing: Calculate current Temperature (Entropy)
-    current_temp = INITIAL_TEMPERATURE * (DECAY_RATE ** counter)
+    current_temp = get_current_temp(counter, winrate_intermediate, winrate_advanced, previous_temp)
     history_entropy.append(current_temp)
 
     sample_list:list[LearnSample] = []
@@ -571,21 +842,26 @@ for counter in range(TOTAL_GENERATIONS):
         print(f"=======================================================")
         
         results = [0, 0, 0] # Wins, Losses, Draws
-        EVAL_GAMES = 50
+        EVAL_GAMES = 30
         
         for i in range(EVAL_GAMES):
-            obs, start_data = battle_start(sample_deck, sample_deck)
-            if start_data.errorPlayer >= 0: raise ValueError("Deck error.")
+            obs, start_data = battle_start(my_deck, my_deck)  # Fixed deck
             your_index = i % 2
-
+            
+            # Alternate between intermediate and advanced for diversity
+            opponent_agent = agent_intermediate if i % 2 == 0 else agent_advanced
+            opp_str = "intermediate" if i % 2 == 0 else "advanced"
+            
             while True:
-                if obs["current"]["result"] >= 0: break
+                if obs["current"]["result"] >= 0:
+                    break
+                
                 if obs["current"]["yourIndex"] == your_index:
-                    selected, _ = mcts_agent(obs, sample_deck, model, exploration_rate=0.05) # Exploit for testing
+                    selected, _ = mcts_agent(obs, my_deck, model, exploration_rate=0.05)  # Exploit
                 else:
-                    selected = random_agent(obs)
+                    selected = opponent_agent(obs)
                 obs = battle_select(selected)
-
+                
             battle_finish()
             result = obs["current"]["result"]
             turns_played = obs["current"]["turn"]
@@ -604,14 +880,16 @@ for counter in range(TOTAL_GENERATIONS):
                 results[1] += 1
                 win_str = "L"
 
+            win_reason = get_win_reason(obs, result)
             current_win_rate = 100 * results[0] / max(1, (results[0] + results[1]))
             
             # USER REQUESTED PRINT FORMAT
             print(f"Episode number: {i+1}")
             print(f"Win or loss (W/L): {win_str}")
+            print(f"Reason: {win_reason}")
             print(f"Taken sides (reward cards): {prizes_taken}")
             print(f"Win_rate: {current_win_rate:.1f}%")
-            print(f"Opponent_bot_name: Random Agent")
+            print(f"Opponent_bot_name: {opp_str}")
             print(f"Turns till game over: {turns_played}")
             print("-" * 30)
 
@@ -626,19 +904,36 @@ for counter in range(TOTAL_GENERATIONS):
         TRAIN_GAMES = 100
 
         for i in range(TRAIN_GAMES):
-            obs, _ = battle_start(sample_deck, sample_deck)
+            deck_name, opponent_deck = random.choice(list(opponent_decks.items()))
+            # Pick the opponent's identity ONCE per game, not once per move,
+            # so a single game doesn't flicker between self-play and a bot mid-match.
+            opponent_agent, opponent_name = get_opponent_agent(current_save_num)
+
+            obs, _ = battle_start(my_deck, opponent_deck)
             samples:list[list[LearnSample]] = [[], []]
 
             while True:
-                if obs["current"]["result"] >= 0: break
-                # Agent plays against itself, using Current Temperature for Exploration
-                selected, sample = mcts_agent(obs, sample_deck, model, exploration_rate=current_temp)
-                samples[obs["current"]["yourIndex"]].append(sample)
+                if obs["current"]["result"] >= 0:
+                    break
+                
+                if obs["current"]["yourIndex"] == 0:  # Your agent
+                    selected, sample = mcts_agent(obs, my_deck, model, exploration_rate=current_temp)
+                    sample.opp_target = compute_opponent_training_targets(to_observation_class(obs), opponent_deck, 0)
+                    sample.archetype_target = archetype_to_id.get(deck_name, ARCHETYPE_UNKNOWN_ID)
+                    samples[0].append(sample)
+                elif opponent_agent is None:  # Self-play: network also pilots the opponent side
+                    selected, sample = mcts_agent(obs, opponent_deck, model, exploration_rate=current_temp)
+                    sample.opp_target = compute_opponent_training_targets(to_observation_class(obs), my_deck, 1)
+                    sample.archetype_target = ARCHETYPE_MY_DECK_ID
+                    samples[1].append(sample)
+                else:
+                    selected = opponent_agent(obs)
                 obs = battle_select(selected)
 
             battle_finish()
             result = obs["current"]["result"]
             turns_played = obs["current"]["turn"]
+
             
             # Print stats for Player 1 point of view during self play
             your_index = 0
@@ -647,18 +942,63 @@ for counter in range(TOTAL_GENERATIONS):
 
             win_reason = get_win_reason(obs, result)
             
-            if result == 2: win_str = "DRAW"
-            elif result == your_index: win_str = "W"
-            else: win_str = "L"
+            if result == 2: 
+                win_str = "DRAW"
+                if opponent_name == "basic":
+                    win_against_basic.append(0)
+                elif opponent_name == "intermediate":
+                    win_against_intermediate.append(0)
+                elif opponent_name == "advanced": 
+                    win_against_advanced.append(0)
+            elif result == your_index:
+                win_str = "W"
+                if opponent_name == "basic":
+                    win_against_basic.append(1)
+                elif opponent_name == "intermediate":
+                    win_against_intermediate.append(1)
+                elif opponent_name == "advanced": 
+                    win_against_advanced.append(1)
+            else: 
+                win_str = "L"
+                if opponent_name == "basic":
+                    win_against_basic.append(0)
+                elif opponent_name == "intermediate":
+                    win_against_intermediate.append(0)
+                elif opponent_name == "advanced": 
+                    win_against_advanced.append(0)
 
+            winrate_basic = (
+                np.mean(win_against_basic) * 100
+                if len(win_against_basic) > 0 else 0
+            )
+
+            winrate_intermediate = (
+                np.mean(win_against_intermediate) * 100
+                if len(win_against_intermediate) > 0 else 0
+            )
+
+            winrate_advanced = (
+                np.mean(win_against_advanced) * 100
+                if len(win_against_advanced) > 0 else 0
+            )
+            
             # USER REQUESTED PRINT FORMAT
             print(f"Episode number: {i+1}", end=", ")
             print(f"Win or loss (W/L): {win_str}", end=", ")
+            print(f"Reason: {win_reason}", end=", ")
             print(f"Taken sides (reward cards): {prizes_taken}", end=", ")
-            print(f"Win_rate: N/A (Self-Play)", end=", ")
-            print(f"Win_reason: {win_reason}", end=", ")
-            print(f"Opponent_bot_name: Self (Self-Play)", end=", ")
+            print(f"Opponent_bot: {opponent_name}", end=", ")
+            print(f'Opp_deck: {deck_name}')
             print(f"Turns till game over: {turns_played}", end=", ")
+            print(
+                f"Win Rates | "
+                f"Basic: {winrate_basic:.1f}% "
+                f"({len(win_against_basic)} games), "
+                f"Intermediate: {winrate_intermediate:.1f}% "
+                f"({len(win_against_intermediate)} games), "
+                f"Advanced: {winrate_advanced:.1f}% "
+                f"({len(win_against_advanced)} games)"
+            )
             print("-" * 30)
 
             # Apply Temporal Difference Labels
@@ -684,6 +1024,8 @@ for counter in range(TOTAL_GENERATIONS):
         mask = []
         label_enc = []
         label_dec = []
+        label_opp = []
+        label_archetype = []
         start = BATCH_SIZE * i
 
         for j in range(start, start + BATCH_SIZE):
@@ -692,6 +1034,8 @@ for counter in range(TOTAL_GENERATIONS):
             input_dec.add(sample.sv_dec)
             label_enc.append(sample.value)
             label_dec.extend(sample.policy)
+            label_opp.append(sample.opp_target)
+            label_archetype.append(sample.archetype_target)
 
             for _ in range(len(sample.policy)): mask.append(1.0)
             for _ in range(64 - len(sample.policy)):
@@ -702,10 +1046,12 @@ for counter in range(TOTAL_GENERATIONS):
         mask_tensor = torch.tensor(mask, dtype=torch.float32, device=device).view(BATCH_SIZE, -1)
         label_tensor_enc = torch.tensor(label_enc, dtype=torch.float32, device=device).view(BATCH_SIZE, -1)
         label_tensor_dec = torch.tensor(label_dec, dtype=torch.float32, device=device).view(BATCH_SIZE, -1)
+        label_tensor_opp = torch.tensor(label_opp, dtype=torch.float32, device=device).view(BATCH_SIZE, -1)
+        label_tensor_archetype = torch.tensor(label_archetype, dtype=torch.long, device=device).view(BATCH_SIZE)
 
         optimizer.zero_grad()
 
-        out_enc, out_dec = model(
+        out_enc, out_dec, out_opp, out_archetype = model(
             torch.tensor(input_enc.index, dtype=torch.int32, device=device),
             torch.tensor(input_enc.value, dtype=torch.float32, device=device),
             torch.tensor(input_enc.offset, dtype=torch.int32, device=device),
@@ -717,7 +1063,9 @@ for counter in range(TOTAL_GENERATIONS):
         loss_dec = loss_fn_dec(out_dec, label_tensor_dec)
         loss_dec = loss_dec * mask_tensor
         loss_dec = loss_dec.sum() / float(BATCH_SIZE)
-        loss = loss_enc + loss_dec
+        loss_opp = loss_fn_opp(out_opp, label_tensor_opp)
+        loss_archetype = loss_fn_archetype(out_archetype, label_tensor_archetype)
+        loss = loss_enc + loss_dec + OPP_LOSS_WEIGHT * loss_opp + ARCHETYPE_LOSS_WEIGHT * loss_archetype
 
         loss.backward()
         optimizer.step()
